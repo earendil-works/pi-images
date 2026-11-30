@@ -1,0 +1,81 @@
+# Publishes a release to npm with trusted publishing (OIDC: no npm token) and provenance, on a `v<version>` tag.
+# `verify` builds the WebAssembly with the pinned toolchain, runs every test, and packs the tarball; `publish`, in the
+# protected `npm-publish` environment, publishes exactly that tarball: first a dry run, then for real. The one-time
+# setup on npmjs.com is in README.md, "Releasing".
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (e.g., v0.1.0)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+      - name: The tag names the package's version
+        run: test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
+      - run: scripts/ci.sh rust
+      - run: scripts/ci.sh build
+      - run: scripts/ci.sh node
+      - run: scripts/ci.sh workerd
+      - run: CHROMIUM_BIN="$(command -v google-chrome)" scripts/ci.sh browser
+      - name: Pack
+        run: |
+          npm pack
+          ls -l ./*.tgz
+          echo "pi-images.wasm $(stat -c %s pi-images.wasm) bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package
+          path: '*.tgz'
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+      - name: Upgrade npm for trusted publishing
+        run: |
+          npm install -g npm@11.16.0 --ignore-scripts
+          npm --version
+      - name: Validate the publication with provenance
+        run: npm publish ./*.tgz --access public --provenance --ignore-scripts --dry-run
+      - name: Publish
+        run: npm publish ./*.tgz --access public --provenance --ignore-scripts

@@ -66,8 +66,15 @@ before(async () => {
 	);
 });
 
-after(() => {
-	chromium.kill("SIGKILL");
+after(async () => {
+	// SIGTERM reaches Chromium also through a wrapper that runs it in a container (`docker run` passes it on); a
+	// SIGKILL would end only the wrapper. The test closes the browser first; this ends one it could not reach.
+	if (chromium.exitCode === null && chromium.signalCode === null) {
+		const exited = new Promise((resolve) => chromium.once("exit", resolve));
+		chromium.kill("SIGTERM");
+		await Promise.race([exited, sleep(10_000)]);
+		chromium.kill("SIGKILL");
+	}
 	server.close();
 	rmSync(profile, { recursive: true, force: true });
 });
@@ -87,7 +94,10 @@ async function endpoint(): Promise<string> {
 	throw new Error("Chromium did not start");
 }
 
-/** A DevTools connection: `call` sends a command (to a page's session when given) and waits for its answer. */
+/**
+ * A DevTools connection: `call` sends a command (to a page's session when given) and waits for its answer; `event`
+ * waits for the next event of a kind in a session.
+ */
 async function connect(url: string) {
 	const socket = new WebSocket(url);
 	await new Promise((resolve, reject) => {
@@ -95,8 +105,16 @@ async function connect(url: string) {
 		socket.addEventListener("error", reject, { once: true });
 	});
 	const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+	const listeners = new Map<string, () => void>();
 	socket.addEventListener("message", (event) => {
-		const message = JSON.parse(String(event.data)) as { id?: number; result?: unknown; error?: { message: string } };
+		const message = JSON.parse(String(event.data)) as {
+			id?: number;
+			result?: unknown;
+			error?: { message: string };
+			method?: string;
+			sessionId?: string;
+		};
+		if (message.method !== undefined) listeners.get(`${message.sessionId}/${message.method}`)?.();
 		const waiting = message.id === undefined ? undefined : pending.get(message.id);
 		if (waiting === undefined) return;
 		pending.delete(message.id!);
@@ -121,19 +139,31 @@ async function connect(url: string) {
 			});
 		});
 	};
-	return { call, close: () => socket.close() };
+	const event = (method: string, sessionId: string): Promise<void> =>
+		new Promise((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`${method}: never came`)), DEADLINE_MS);
+			listeners.set(`${sessionId}/${method}`, () => {
+				clearTimeout(timer);
+				listeners.delete(`${sessionId}/${method}`);
+				resolve();
+			});
+		});
+	return { call, event, close: () => socket.close() };
 }
 
 it("gives Node's outputs for every case, in Chromium's main thread", async () => {
 	const devtools = await connect(await endpoint());
 	try {
 		const port = (server.address() as AddressInfo).port;
-		const { targetId } = (await devtools.call("Target.createTarget", {
-			url: `http://127.0.0.1:${port}/test/browser/page.html`,
-		})) as { targetId: string };
+		const { targetId } = (await devtools.call("Target.createTarget", { url: "about:blank" })) as { targetId: string };
 		const { sessionId } = (await devtools.call("Target.attachToTarget", { targetId, flatten: true })) as {
 			sessionId: string;
 		};
+		await devtools.call("Page.enable", {}, sessionId);
+		// Evaluated only once the page loaded: an evaluation in the blank page's context would die with it.
+		const loaded = devtools.event("Page.loadEventFired", sessionId);
+		await devtools.call("Page.navigate", { url: `http://127.0.0.1:${port}/test/browser/page.html` }, sessionId);
+		await loaded;
 		const expression = `new Promise((resolve) => { const ready = () => window.result ? resolve(window.result) : setTimeout(ready, 20); ready(); })`;
 		const evaluated = (await devtools.call(
 			"Runtime.evaluate",
@@ -146,8 +176,8 @@ it("gives Node's outputs for every case, in Chromium's main thread", async () =>
 			expected.push(await fitDigest(await job(), bytesOf(file), max, orientation));
 		}
 		assert.deepEqual(evaluated.result.value, expected);
-		await devtools.call("Browser.close", {});
 	} finally {
+		await devtools.call("Browser.close", {});
 		devtools.close();
 	}
 });
