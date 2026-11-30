@@ -17,7 +17,8 @@ export type ImageJob = {
 	check(bytes: Uint8Array): ImageSize | undefined;
 	/**
 	 * Decodes `bytes` into the largest size within `maxWidth` x `maxHeight` once turned upright by EXIF `orientation`
-	 * (1 to 8), never larger, and keeps it for `shrink` and the encoders; `undefined` when they do not decode.
+	 * (1 to 8; any other value is upright), never larger, and keeps it for `shrink` and the encoders; `undefined` when
+	 * they do not decode.
 	 */
 	fit(bytes: Uint8Array, maxWidth: number, maxHeight: number, orientation: number): FittedImage | undefined;
 	/** Scales the kept image down to `size` (at most its size). */

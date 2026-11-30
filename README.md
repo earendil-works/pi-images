@@ -30,7 +30,8 @@ if (fitted !== undefined) {
 job.close();
 ```
 
-`orientation` is the EXIF orientation, 1 to 8. The library does not read EXIF; the caller passes it.
+`orientation` is the EXIF orientation, 1 to 8; any other value is taken as upright. The library does not read EXIF;
+the caller passes it.
 
 The API:
 
@@ -54,8 +55,9 @@ The API:
 - **`job.close()`** drops the instance.
 
 The format comes from the bytes, not from a declared type: PNG (8 and 16 bits, gray, palette, transparency,
-interlaced, the default image of an APNG), JPEG (baseline, progressive, gray, CMYK), GIF (the first frame on its
-logical screen), WebP (lossy, lossless, alpha, the first frame of an animation) and BMP.
+interlaced, the default image of an APNG), JPEG (baseline, progressive, gray, CMYK, and lossless at 2 to 16 bits), GIF
+(the first frame on its logical screen), WebP (lossy, lossless, alpha, the first frame of an animation) and BMP. A file
+cut short, damaged, or without pixels is refused (`undefined`).
 
 ## Memory
 

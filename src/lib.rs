@@ -93,7 +93,7 @@ pub unsafe extern "C" fn check(pointer: *const u8, len: usize) -> i32 {
 }
 
 /// Decodes the bytes into the largest size within `max_width` x `max_height` once turned upright by `orientation`
-/// (EXIF, 1 to 8), never larger, and keeps it: 0 when they decode, -1 when not.
+/// (EXIF, 1 to 8; any other value is upright), never larger, and keeps it: 0 when they decode, -1 when not.
 ///
 /// # Safety
 /// `pointer` and `len` are an `alloc` buffer the host filled.
@@ -193,7 +193,7 @@ mod tests {
     fn alloc_gives_an_empty_input_a_buffer_dealloc_frees() {
         let pointer = alloc(0);
         assert!(!pointer.is_null());
-        // SAFETY: the pointer and length of the `allocate` above.
+        // SAFETY: the pointer and length of the `alloc` above.
         unsafe { dealloc(pointer, 0) };
     }
 
