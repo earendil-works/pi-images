@@ -34,6 +34,14 @@ struct Job {
     output: Vec<u8>,
 }
 
+impl Job {
+    /// Frees the kept image and the last encoding.
+    fn release(&mut self) {
+        self.image = None;
+        self.output = Vec::new();
+    }
+}
+
 thread_local! {
     static JOB: RefCell<Job> = const {
         RefCell::new(Job { source: Size { width: 0, height: 0 }, image: None, output: Vec::new() })
@@ -43,11 +51,6 @@ thread_local! {
 /// A buffer of `len` bytes for the input; the host frees it with `dealloc`.
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    allocate(len)
-}
-
-/// `alloc`'s work, in Rust's ABI so a test sees its panic (an `extern "C"` function aborts instead).
-fn allocate(len: usize) -> *mut u8 {
     let layout = input_layout(len);
     // SAFETY: the layout's size is not zero.
     let pointer = unsafe { std::alloc::alloc(layout) };
@@ -76,10 +79,7 @@ fn input_layout(len: usize) -> Layout {
 /// reuses their memory instead of growing it.
 #[no_mangle]
 pub extern "C" fn release() {
-    JOB.with_borrow_mut(|job| {
-        job.image = None;
-        job.output = Vec::new();
-    })
+    JOB.with_borrow_mut(Job::release)
 }
 
 /// Decodes the bytes to check them and keeps nothing: 0 when they decode (the size as stored is then the source's),
@@ -105,8 +105,7 @@ pub unsafe extern "C" fn fit(pointer: *const u8, len: usize, max_width: u32, max
 fn run(bytes: &[u8], request: Request) -> i32 {
     JOB.with_borrow_mut(|job| {
         // The previous image and output go first, so this decode reuses their memory.
-        job.image = None;
-        job.output = Vec::new();
+        job.release();
         match decode(bytes, request) {
             Ok(decoded) => {
                 job.source = decoded.source;
@@ -192,16 +191,26 @@ mod tests {
 
     #[test]
     fn alloc_gives_an_empty_input_a_buffer_dealloc_frees() {
-        let pointer = allocate(0);
+        let pointer = alloc(0);
         assert!(!pointer.is_null());
         // SAFETY: the pointer and length of the `allocate` above.
         unsafe { dealloc(pointer, 0) };
     }
 
     #[test]
+    fn a_decode_that_fails_keeps_no_image_from_before() {
+        let png = include_bytes!("../fixtures/png-rgb.png");
+        let fit = Request::Fit { max_width: 100, max_height: 100, orientation: 1 };
+        assert_eq!(run(png, fit), 0);
+        assert_eq!((image_width(), image_height()), (48, 32));
+        assert_eq!(run(b"not an image", fit), -1);
+        assert_eq!((image_width(), image_height()), (0, 0));
+    }
+
+    #[test]
     #[should_panic(expected = "an input buffer fits in memory")]
     fn alloc_traps_for_a_length_past_any_layout() {
-        // On wasm32 that is 2 GiB or more: a panic, which aborts the call as a trap, never a pointer out of bounds.
-        allocate(usize::MAX);
+        // On wasm32 that is 2 GiB or more: a panic, which aborts `alloc` as a trap, never a pointer out of bounds.
+        input_layout(usize::MAX);
     }
 }

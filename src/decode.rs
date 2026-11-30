@@ -124,19 +124,20 @@ fn jpeg(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     // A check decodes every coefficient but writes the smallest pixels: 1/8 of each side.
     let wanted = plan.map_or(Size { width: 1, height: 1 }, |plan| plan.target);
     // Lossless JPEG has no DCT to scale.
-    let decoded = if info.coding_process == jpeg_decoder::CodingProcess::Lossless {
-        stored
-    } else {
-        scaled(&mut decoder, stored, wanted)?
-    };
+    let lossless = info.coding_process == jpeg_decoder::CodingProcess::Lossless;
+    let decoded = if lossless { stored } else { scaled(&mut decoder, stored, wanted)? };
     let mut pixels = decoder.decode()?;
+    if lossless {
+        // `jpeg-decoder` stores every sample of a precision other than 8 in two bytes, whatever pixel format it
+        // reports (it calls 2 to 8 bits L8): those become one byte at their precision.
+        let precision = sample_precision(bytes).ok_or(DecodeError)?;
+        if precision != 8 {
+            to_eight_bits(&mut pixels, precision);
+        }
+    }
     let format = decoder.info().ok_or(DecodeError)?.pixel_format;
     let channels = match format {
-        jpeg_decoder::PixelFormat::L8 => 1,
-        jpeg_decoder::PixelFormat::L16 => {
-            to_gray8(&mut pixels, sample_precision(bytes).ok_or(DecodeError)?);
-            1
-        }
+        jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::L16 => 1,
         jpeg_decoder::PixelFormat::RGB24 => 3,
         jpeg_decoder::PixelFormat::CMYK32 => {
             cmyk_to_rgb(&mut pixels);
@@ -185,8 +186,9 @@ fn sample_precision(bytes: &[u8]) -> Option<u32> {
     None
 }
 
-/// 16-bit gray samples as `jpeg-decoder` gives them (native byte order, `precision` bits used) to 8 bits in place.
-fn to_gray8(pixels: &mut Vec<u8>, precision: u32) {
+/// Two-byte samples as `jpeg-decoder` gives them (native byte order, `precision` bits used) to one byte each, in
+/// place, scaled from `precision` bits to 8.
+fn to_eight_bits(pixels: &mut Vec<u8>, precision: u32) {
     let max = (1u32 << precision) - 1;
     let count = pixels.len() / 2;
     for index in 0..count {
@@ -417,11 +419,34 @@ mod tests {
     }
 
     #[test]
-    fn reads_16_and_12_bit_gray_jpeg_samples_at_their_precision() {
-        for precision in [16, 12] {
+    fn reads_lossless_gray_samples_of_every_precision_at_that_precision() {
+        // The midpoint, 2^(p-1) of 2^p - 1, rounded to 8 bits: 136 at 4 bits, 129 at 7, 128 from 8 up.
+        for precision in 2..=16u32 {
             let fit = Request::Fit { max_width: 10, max_height: 10, orientation: 1 };
-            let image = decode(&lossless_midpoint(precision), fit).unwrap().image.unwrap();
-            assert_eq!(grays(&image), vec![128], "{precision} bits");
+            let image = decode(&lossless_midpoint(precision as u8), fit).unwrap().image.unwrap();
+            let max = (1u32 << precision) - 1;
+            let expected = ((1u32 << (precision - 1)) * 255 + max / 2) / max;
+            assert_eq!(grays(&image), vec![expected as u8], "{precision} bits");
+        }
+    }
+
+    /// A 1x1 lossless (SOF3) RGB JPEG of `precision` bits whose samples are the predictor's start, half the range.
+    fn lossless_rgb_midpoint(precision: u8) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc4, 0, 20, 0, 1];
+        bytes.extend([0; 15]);
+        bytes.push(0);
+        bytes.extend([0xff, 0xc3, 0, 17, precision, 0, 1, 0, 1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        // Three differences of 0, one bit each, padded with ones.
+        bytes.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 1, 0, 0, 0x1f, 0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn reads_lossless_colour_samples_at_their_precision() {
+        for (precision, expected) in [(4u8, 136u8), (8, 128), (12, 128), (16, 128)] {
+            let fit = Request::Fit { max_width: 10, max_height: 10, orientation: 1 };
+            let image = decode(&lossless_rgb_midpoint(precision), fit).unwrap().image.unwrap();
+            assert_eq!(image.pixels[..3], [expected; 3], "{precision} bits");
         }
     }
 
