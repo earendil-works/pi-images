@@ -20,7 +20,6 @@ mod sniff;
 
 use std::alloc::Layout;
 use std::cell::RefCell;
-use std::ptr::NonNull;
 
 use decode::{decode, Request};
 use pixels::{Image, Size};
@@ -49,12 +48,7 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 
 /// `alloc`'s work, in Rust's ABI so a test sees its panic (an `extern "C"` function aborts instead).
 fn allocate(len: usize) -> *mut u8 {
-    // An empty buffer is never read or freed.
-    if len == 0 {
-        return NonNull::dangling().as_ptr();
-    }
-    // Past `isize::MAX` (2 GiB here) there is no layout: a trap, as for any input too large.
-    let layout = Layout::array::<u8>(len).expect("an input buffer fits in memory");
+    let layout = input_layout(len);
     // SAFETY: the layout's size is not zero.
     let pointer = unsafe { std::alloc::alloc(layout) };
     if pointer.is_null() {
@@ -69,9 +63,13 @@ fn allocate(len: usize) -> *mut u8 {
 /// `pointer` and `len` are those of one `alloc` call, freed once.
 #[no_mangle]
 pub unsafe extern "C" fn dealloc(pointer: *mut u8, len: usize) {
-    if len > 0 {
-        std::alloc::dealloc(pointer, Layout::array::<u8>(len).expect("alloc made this layout"));
-    }
+    std::alloc::dealloc(pointer, input_layout(len));
+}
+
+/// The layout of an input buffer of `len` bytes: at least one, since allocating nothing is not allowed. Past
+/// `isize::MAX` (2 GiB here) there is no layout: a trap, as for any input too large.
+fn input_layout(len: usize) -> Layout {
+    Layout::array::<u8>(len.max(1)).expect("an input buffer fits in memory")
 }
 
 /// Frees the kept image and the last encoding: the host calls it before it allocates the next input, so that input
@@ -193,8 +191,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alloc_gives_an_empty_input_a_pointer_it_never_reads() {
-        assert!(!allocate(0).is_null());
+    fn alloc_gives_an_empty_input_a_buffer_dealloc_frees() {
+        let pointer = allocate(0);
+        assert!(!pointer.is_null());
+        // SAFETY: the pointer and length of the `allocate` above.
+        unsafe { dealloc(pointer, 0) };
     }
 
     #[test]

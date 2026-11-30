@@ -366,6 +366,56 @@ mod tests {
         bytes
     }
 
+    /// An 8-bit lossless (SOF3) gray JPEG of `pixels` (`width` per row), predictor 1, with a Huffman table giving every
+    /// difference category a 4-bit code.
+    fn lossless_jpeg(width: u16, pixels: &[u8]) -> Vec<u8> {
+        let height = (pixels.len() / width as usize) as u16;
+        let mut bits: Vec<bool> = Vec::new();
+        for (index, &value) in pixels.iter().enumerate() {
+            let (x, y) = (index % width as usize, index / width as usize);
+            let predicted = match (x, y) {
+                (0, 0) => 128,
+                (0, _) => pixels[index - width as usize] as i32,
+                _ => pixels[index - 1] as i32,
+            };
+            let difference = value as i32 - predicted;
+            let category = 32 - difference.unsigned_abs().leading_zeros();
+            bits.extend((0..4).rev().map(|bit| (category >> bit) & 1 == 1));
+            let magnitude = if difference >= 0 { difference } else { difference + (1 << category) - 1 } as u32;
+            bits.extend((0..category).rev().map(|bit| (magnitude >> bit) & 1 == 1));
+        }
+        bits.resize(bits.len().div_ceil(8) * 8, true);
+        let mut scan = Vec::new();
+        for byte in bits.chunks(8).map(|chunk| chunk.iter().fold(0u8, |acc, &bit| acc << 1 | bit as u8)) {
+            scan.push(byte);
+            if byte == 0xff {
+                scan.push(0);
+            }
+        }
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc4, 0, 3 + 16 + 9, 0, 0, 0, 0, 9];
+        bytes.extend([0; 12]);
+        bytes.extend(0..9);
+        bytes.extend([0xff, 0xc3, 0, 11, 8]);
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        bytes.extend([1, 1, 0x11, 0, 0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0]);
+        bytes.extend(scan);
+        bytes.extend([0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn decodes_a_lossless_jpeg_whole_since_it_has_no_dct_to_scale() {
+        // 16x16, left half black, right half white: fitted to 2x2, each output pixel one quarter, black or white.
+        let pixels: Vec<u8> = (0..256).map(|index| if index % 16 < 8 { 0 } else { 255 }).collect();
+        let jpeg = lossless_jpeg(16, &pixels);
+        let unscaled = decode(&jpeg, Request::Fit { max_width: 16, max_height: 16, orientation: 1 }).unwrap();
+        assert_eq!(grays(&unscaled.image.unwrap()), pixels);
+        let fit = Request::Fit { max_width: 2, max_height: 2, orientation: 1 };
+        let image = decode(&jpeg, fit).unwrap().image.unwrap();
+        assert_eq!(grays(&image), vec![0, 255, 0, 255]);
+    }
+
     #[test]
     fn reads_16_and_12_bit_gray_jpeg_samples_at_their_precision() {
         for precision in [16, 12] {
