@@ -2,7 +2,8 @@
 // (library, fixture) runs in a fresh process with this process's Node flags (pass a session worker's, such as
 // `--liftoff-only`), since WebAssembly memory never shrinks: the job's or Photon's memory after the run is its peak.
 // pi-images: a fresh job, `fit`, then the encoding Durable's loop tries first (JPEG at 80 for a JPEG, else PNG).
-// Photon: decode, Lanczos3 resize, the same encoding. Times are medians of the runs after a first, cold one.
+// Photon: decode, Lanczos3 resize, the same encoding. Times are medians of the runs after a first, cold one. Then the
+// small fixtures checked only, as an image returned as it is: a fresh job's `check`, against Photon's decode.
 // Run: npm run build && npm run fixtures && node --expose-gc bench/bench.ts [runs]
 
 import { execFileSync } from "node:child_process";
@@ -22,6 +23,8 @@ const FIXTURES = [
 	"large/photo-300x200.png",
 ];
 const LIMIT = 2000;
+/** Fixtures also measured as an image returned as it is: decoded to check it, nothing encoded. */
+const CHECKED = ["large/photo-300x200.jpg", "large/photo-300x200.png"];
 
 type Row = { cold: number; median: number; mib: number; bytes: number };
 
@@ -41,7 +44,7 @@ async function all(runs: number): Promise<void> {
 		"| fixture | pi-images ms (cold) | pi-images peak MiB | bytes | Photon ms (cold) | Photon peak MiB | bytes |",
 	);
 	console.log("| --- | --- | --- | --- | --- | --- | --- |");
-	for (const fixture of FIXTURES) {
+	for (const fixture of [...FIXTURES, ...CHECKED.map((file) => `check:${file}`)]) {
 		const row = (library: string): Row =>
 			JSON.parse(
 				execFileSync(
@@ -62,7 +65,9 @@ async function all(runs: number): Promise<void> {
 }
 
 /** `runs` preparations of `file` by `library` in this process. */
-async function one(library: string, file: string, runs: number): Promise<Row> {
+async function one(library: string, fixture: string, runs: number): Promise<Row> {
+	const checkOnly = fixture.startsWith("check:");
+	const file = checkOnly ? fixture.slice("check:".length) : fixture;
 	const bytes = new Uint8Array(readFileSync(new URL(`../fixtures/${file}`, import.meta.url)));
 	const jpeg = file.endsWith(".jpg");
 	const times: number[] = [];
@@ -75,8 +80,13 @@ async function one(library: string, file: string, runs: number): Promise<Row> {
 		for (let run = 0; run < runs; run++) {
 			const start = performance.now();
 			const job = await openImageJob(module);
-			job.fit(bytes, LIMIT, LIMIT, 1);
-			size = (jpeg ? job.jpeg(80) : job.png())!.length;
+			if (checkOnly) {
+				job.check(bytes);
+				size = bytes.length;
+			} else {
+				job.fit(bytes, LIMIT, LIMIT, 1);
+				size = (jpeg ? job.jpeg(80) : job.png())!.length;
+			}
 			times.push(performance.now() - start);
 			peak = Math.max(peak, job.memoryBytes);
 			job.close();
@@ -88,6 +98,12 @@ async function one(library: string, file: string, runs: number): Promise<Row> {
 		for (let run = 0; run < runs; run++) {
 			const start = performance.now();
 			const image = PhotonImage.new_from_byteslice(bytes);
+			if (checkOnly) {
+				size = bytes.length;
+				times.push(performance.now() - start);
+				image.free();
+				continue;
+			}
 			const scale = Math.min(1, LIMIT / image.get_width(), LIMIT / image.get_height());
 			const width = Math.max(1, Math.round(image.get_width() * scale));
 			const height = Math.max(1, Math.round(image.get_height() * scale));
