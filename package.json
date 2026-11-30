@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-images",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Decode, fit and encode images in WebAssembly: streamed rows, scaled JPEG decoding, EXIF orientation, memory freed with the instance",
 	"type": "module",
 	"main": "./dist/index.js",
