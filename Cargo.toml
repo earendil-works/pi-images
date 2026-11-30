@@ -1,0 +1,28 @@
+[package]
+name = "pi-images"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Decode, fit and encode images in WebAssembly, freeing all memory with the instance"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+png = "0.18.1"
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
+gif = { version = "0.13.3", default-features = false, features = ["std"] }
+image-webp = "0.2.4"
+image = { version = "0.25.10", default-features = false, features = ["bmp"] }
+
+[workspace]
+members = ["fixtures/generate"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

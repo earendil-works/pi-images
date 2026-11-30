@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- The library in a browser's main thread, as a page loads it: the wasm fetched and compiled, every case of
+     outputs.js fitted; the result in `window.result` for browser.test.ts. -->
+<meta charset="utf-8" />
+<title>pi-images</title>
+<script type="module">
+	import { openImageJob } from "/dist/index.js";
+	import { cases, fitDigest } from "/test/outputs.js";
+
+	window.result = (async () => {
+		const module = await WebAssembly.compileStreaming(fetch("/pi-images.wasm"));
+		const fixtures = await (await fetch("/fixtures/fixtures.json")).json();
+		const digests = [];
+		for (const { file, max, orientation } of cases(fixtures)) {
+			const bytes = new Uint8Array(await (await fetch(`/fixtures/${file}`)).arrayBuffer());
+			const job = await openImageJob(module);
+			digests.push(await fitDigest(job, bytes, max, orientation));
+			job.close();
+		}
+		return digests;
+	})();
+</script>

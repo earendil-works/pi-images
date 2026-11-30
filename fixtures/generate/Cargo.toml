@@ -1,0 +1,15 @@
+[package]
+name = "generate"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+png = "0.18.1"
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
+gif = { version = "0.13.3", default-features = false, features = ["std"] }
+image-webp = "0.2.4"
+image = { version = "0.25.10", default-features = false, features = ["bmp"] }
+webp = { version = "0.3.1", default-features = false }
+flate2 = "1"

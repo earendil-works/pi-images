@@ -1,0 +1,4 @@
+# The module's memory ceiling, 512 MiB: an 8192x8192 image decoded whole (256 MiB of RGBA) plus its buffers fits;
+# anything that needs more traps instead of growing the host's process toward wasm32's 4 GiB.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--max-memory=536870912"]
