@@ -9,6 +9,11 @@ import { bytesOf, decoded, type Fixture, fixtures, gridDifferences, job, upright
 
 const images = fixtures.filter((fixture) => fixture.kind === "image");
 
+/** The image fixture named `file`. */
+function fixtureNamed(file: string): Fixture {
+	return images.find((fixture) => fixture.file === file)!;
+}
+
 /** The kept image as PNG, decoded by Photon. */
 function keptPixels(images: ImageJob) {
 	return decoded(images.png()!.slice());
@@ -195,20 +200,50 @@ describe("peak memory", () => {
 });
 
 describe("a job for several images", () => {
-	it("gives the same results as fresh jobs, and keeps its memory at the largest image's peak", async () => {
+	it("gives the same results as fresh jobs", async () => {
 		const shared = await job();
-		const files = ["large/photo-4000x3000.jpg", "png-rgba.png", "large/photo-3000x2000.png", "webp-lossy.webp"];
-		const peaks: number[] = [];
-		for (const file of files) {
+		for (const file of [
+			"large/photo-4000x3000.jpg",
+			"png-rgba.png",
+			"large/photo-3000x2000.png",
+			"webp-lossy.webp",
+		]) {
 			const fresh = await job();
 			fresh.fit(bytesOf(file), 2000, 2000, 1);
 			const alone = fresh.png()!.slice();
-			const fit = shared.fit(bytesOf(file), 2000, 2000, 1);
-			assert.ok(fit);
+			assert.ok(shared.fit(bytesOf(file), 2000, 2000, 1));
 			assert.deepEqual(shared.png()!.slice(), alone);
-			peaks.push(shared.memoryBytes);
 		}
-		assert.equal(peaks.at(-1), Math.max(...peaks));
+	});
+
+	it("stays within 1 MiB of the largest single image's peak over a burst, its previous image freed first", async () => {
+		// Each image's peak in a fresh job, against one job doing them all in a row, twice over: the previous image and
+		// encoding are freed before the next input is allocated, so the allocator reuses their memory.
+		const files = [
+			"large/photo-4000x3000.jpg",
+			"large/photo-3000x2000.png",
+			"large/screen-3000x2000.png",
+			"large/photo-4000x3000-progressive.jpg",
+			"large/photo-4000x3000.jpg",
+			"large/photo-3000x2000.png",
+		];
+		const run = (images: ImageJob, file: string) => {
+			images.fit(bytesOf(file), 2000, 2000, 1);
+			return file.endsWith(".jpg") ? images.jpeg(80) : images.png();
+		};
+		let largest = 0;
+		for (const file of files) {
+			const fresh = await job();
+			run(fresh, file);
+			largest = Math.max(largest, fresh.memoryBytes);
+		}
+		const shared = await job();
+		for (const file of [...files, ...files]) run(shared, file);
+		const over = (shared.memoryBytes - largest) / 1024 / 1024;
+		console.log(
+			`a burst of ${files.length * 2}: ${(shared.memoryBytes / 1024 / 1024).toFixed(1)} MiB, ${over.toFixed(1)} over the largest single`,
+		);
+		assert.ok(over <= 1, `${over} MiB over`);
 	});
 
 	it("checks without keeping an image, and fits again after a check", async () => {
@@ -226,6 +261,19 @@ describe("a job for several images", () => {
 		assert.equal(images.fit(new Uint8Array([1, 2, 3]), 4000, 4000, 1), undefined);
 		// Encoding needs a fitted image: the earlier one is gone, so the call traps.
 		assert.throws(() => images.png(), WebAssembly.RuntimeError);
+	});
+
+	it("treats an orientation outside 1 to 8 as upright, in its size and its pixels", async () => {
+		const images = await job();
+		const fixture = fixtureNamed("png-rgb.png");
+		for (const orientation of [0, 9, 255]) {
+			assert.deepEqual(images.fit(bytesOf(fixture.file), 4000, 4000, orientation), {
+				from: { width: 48, height: 32 },
+				width: 48,
+				height: 32,
+			});
+			assert.deepEqual(gridDifferences(keptPixels(images), fixture.grid, fixture.block, 0), []);
+		}
 	});
 
 	it("throws on every call once closed", async () => {

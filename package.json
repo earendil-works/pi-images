@@ -28,7 +28,9 @@
 		"test": "node --test --test-concurrency=1 'test/*.test.ts'",
 		"test:workerd": "node --test test/workerd/workerd.test.ts",
 		"test:browser": "node --test test/browser/browser.test.ts",
-		"bench": "node --expose-gc bench/bench.ts"
+		"bench": "node --expose-gc bench/bench.ts",
+		"digests": "node scripts/digests.ts",
+		"notices": "node scripts/notices.ts"
 	},
 	"keywords": [
 		"image",

@@ -55,16 +55,20 @@ struct Plan {
 }
 
 impl Request {
-    /// The upright size of an image stored at `stored` (as stored for a check), and how a fit scales it.
-    fn plan(self, stored: Size) -> (Size, Option<Plan>) {
-        match self {
+    /// The upright size of an image stored at `stored` (as stored for a check), and how a fit scales it. An image
+    /// with no pixels is refused: there is nothing to fit or return.
+    fn plan(self, stored: Size) -> Result<(Size, Option<Plan>), DecodeError> {
+        if stored.width == 0 || stored.height == 0 {
+            return Err(DecodeError);
+        }
+        Ok(match self {
             Request::Check => (stored, None),
             Request::Fit { max_width, max_height, orientation } => {
                 let source = stored.oriented(orientation);
                 let target = fitted(source, max_width, max_height).oriented(orientation);
                 (source, Some(Plan { target, orientation }))
             }
-        }
+        })
     }
 }
 
@@ -89,11 +93,13 @@ fn png(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     let mut reader = decoder.read_info()?;
     let stored = Size { width: reader.info().width, height: reader.info().height };
     let channels = reader.output_color_type().0.samples();
-    let (source, plan) = request.plan(stored);
+    let (source, plan) = request.plan(stored)?;
     if reader.info().interlaced {
         // Adam7 delivers rows in passes: the image decodes whole.
         let mut pixels = vec![0; reader.output_buffer_size().ok_or(DecodeError)?];
         reader.next_frame(&mut pixels)?;
+        // As on the row path: a file cut short after its last row is damaged too.
+        reader.finish()?;
         return Ok(Decoded { source, image: whole(pixels, stored, channels, plan)? });
     }
     let Some(Plan { target, orientation }) = plan else {
@@ -114,21 +120,21 @@ fn jpeg(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     decoder.read_info()?;
     let info = decoder.info().ok_or(DecodeError)?;
     let stored = Size { width: info.width as u32, height: info.height as u32 };
-    let (source, plan) = request.plan(stored);
+    let (source, plan) = request.plan(stored)?;
     // A check decodes every coefficient but writes the smallest pixels: 1/8 of each side.
     let wanted = plan.map_or(Size { width: 1, height: 1 }, |plan| plan.target);
-    let decoded = scaled(&mut decoder, stored, wanted)?;
+    // Lossless JPEG has no DCT to scale.
+    let decoded = if info.coding_process == jpeg_decoder::CodingProcess::Lossless {
+        stored
+    } else {
+        scaled(&mut decoder, stored, wanted)?
+    };
     let mut pixels = decoder.decode()?;
     let format = decoder.info().ok_or(DecodeError)?.pixel_format;
     let channels = match format {
         jpeg_decoder::PixelFormat::L8 => 1,
         jpeg_decoder::PixelFormat::L16 => {
-            // Big-endian 16-bit gray: keep the high byte.
-            let count = pixels.len() / 2;
-            for index in 0..count {
-                pixels[index] = pixels[index * 2];
-            }
-            pixels.truncate(count);
+            to_gray8(&mut pixels, sample_precision(bytes).ok_or(DecodeError)?);
             1
         }
         jpeg_decoder::PixelFormat::RGB24 => 3,
@@ -141,22 +147,53 @@ fn jpeg(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
 }
 
 /// Sets `decoder` to the smallest DCT scaling (1/8 to 8/8 of each side) at least `wanted` on both sides, and returns
-/// the size it decodes to. `jpeg-decoder` picks a scale once either side is large enough, so the scale is chosen here
-/// and asked for by its exact size; where that would still undershoot (tiny sides round alike), it decodes in full.
+/// the size it decodes to. `jpeg-decoder` takes the smallest scale at which *either* side reaches what is asked, so a
+/// narrow image (its short side already 1 pixel at 1/8) would decode too small: the scale is chosen here, for the side
+/// that needs the most, and asked for on that side alone (the other side asked for 65,535, which no smaller scale
+/// reaches).
 fn scaled(decoder: &mut jpeg_decoder::Decoder<Cursor<&[u8]>>, stored: Size, wanted: Size) -> Result<Size, DecodeError> {
     let side = |length: u32, eighths: u32| (length * eighths - 1) / 8 + 1;
-    let eighths = [1, 2, 4, 8]
-        .into_iter()
-        .find(|&eighths| side(stored.width, eighths) >= wanted.width && side(stored.height, eighths) >= wanted.height)
-        .unwrap_or(8);
-    let ask = Size { width: side(stored.width, eighths), height: side(stored.height, eighths) };
-    let (width, height) = decoder.scale(ask.width as u16, ask.height as u16)?;
-    let size = Size { width: width as u32, height: height as u32 };
-    if size.width >= wanted.width && size.height >= wanted.height {
-        return Ok(size);
-    }
-    let (width, height) = decoder.scale(stored.width as u16, stored.height as u16)?;
+    let needed = |length: u32, wanted: u32| [1, 2, 4, 8].into_iter().find(|&e| side(length, e) >= wanted).unwrap_or(8);
+    let (by_width, by_height) = (needed(stored.width, wanted.width), needed(stored.height, wanted.height));
+    let ask = if by_width >= by_height {
+        (side(stored.width, by_width) as u16, u16::MAX)
+    } else {
+        (u16::MAX, side(stored.height, by_height) as u16)
+    };
+    let (width, height) = decoder.scale(ask.0, ask.1)?;
     Ok(Size { width: width as u32, height: height as u32 })
+}
+
+/// The sample precision (bits) of a JPEG's frame: its first SOF segment's precision byte.
+fn sample_precision(bytes: &[u8]) -> Option<u32> {
+    let mut at = 2;
+    while at + 4 < bytes.len() {
+        if bytes[at] != 0xff {
+            return None;
+        }
+        let marker = bytes[at + 1];
+        if marker == 0xff {
+            at += 1;
+            continue;
+        }
+        // SOF0 to SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return bytes.get(at + 4).map(|&precision| precision as u32);
+        }
+        at += 2 + u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+    }
+    None
+}
+
+/// 16-bit gray samples as `jpeg-decoder` gives them (native byte order, `precision` bits used) to 8 bits in place.
+fn to_gray8(pixels: &mut Vec<u8>, precision: u32) {
+    let max = (1u32 << precision) - 1;
+    let count = pixels.len() / 2;
+    for index in 0..count {
+        let sample = u16::from_ne_bytes([pixels[index * 2], pixels[index * 2 + 1]]) as u32;
+        pixels[index] = ((sample.min(max) * 255 + max / 2) / max) as u8;
+    }
+    pixels.truncate(count);
 }
 
 /// CMYK as `jpeg-decoder` gives it (ink amounts: 0 is no ink, Adobe's inversion already undone) to RGB in place, as
@@ -183,7 +220,7 @@ fn gif(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     let mut decoder = options.read_info(Cursor::new(bytes))?;
     let stored = Size { width: decoder.width() as u32, height: decoder.height() as u32 };
     let frame = decoder.read_next_frame()?.ok_or(DecodeError)?;
-    let (source, plan) = request.plan(stored);
+    let (source, plan) = request.plan(stored)?;
     if plan.is_none() {
         return Ok(Decoded { source, image: None });
     }
@@ -208,7 +245,7 @@ fn webp(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     // The first frame of an animation.
     let mut pixels = vec![0; decoder.output_buffer_size().ok_or(DecodeError)?];
     decoder.read_image(&mut pixels)?;
-    let (source, plan) = request.plan(stored);
+    let (source, plan) = request.plan(stored)?;
     Ok(Decoded { source, image: whole(pixels, stored, channels, plan)? })
 }
 
@@ -219,13 +256,8 @@ fn bmp(bytes: &[u8], request: Request) -> Result<Decoded, DecodeError> {
     let channels = decoder.color_type().channel_count() as usize;
     let mut pixels = vec![0; usize::try_from(decoder.total_bytes()).map_err(|_| DecodeError)?];
     decoder.read_image(&mut pixels)?;
-    let (source, plan) = request.plan(stored);
+    let (source, plan) = request.plan(stored)?;
     Ok(Decoded { source, image: whole(pixels, stored, channels, plan)? })
-}
-
-/// The image `shrink` makes of `image`: `size`, by the same area filter.
-pub fn shrink(image: &Image, size: Size) -> Option<Image> {
-    area::scale(&image.pixels, image.size, image.channels, size, 1)
 }
 
 #[cfg(test)]
@@ -258,6 +290,89 @@ mod tests {
         assert_eq!(image.size, Size { width: 1, height: 1000 });
         let rows: Vec<u8> = image.pixels.chunks(3).map(|pixel| pixel[0]).collect();
         assert!(rows[100] < 40 && rows[101] > 215 && rows[998] < 40 && rows[999] > 215, "{:?}", &rows[96..104]);
+    }
+
+    /// A gray JPEG of `width` x `height` whose pixels alternate black and white every two along its long side.
+    fn striped_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let long = width.max(height) as usize;
+        let pixels: Vec<u8> = (0..long).map(|at| if (at / 2) % 2 == 0 { 0 } else { 255 }).collect();
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 100)
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        out
+    }
+
+    /// The gray values of a fitted image, pixel by pixel.
+    fn grays(image: &Image) -> Vec<u8> {
+        image.pixels.chunks(image.channels).map(|pixel| pixel[0]).collect()
+    }
+
+    #[test]
+    fn decodes_a_narrow_jpeg_at_full_detail_when_unscaled() {
+        // A 1-pixel side reaches any request at 1/8 already; the long side decides the scale, and here it needs all.
+        for (width, height) in [(1, 64), (64, 1)] {
+            let fit = Request::Fit { max_width: 2000, max_height: 2000, orientation: 1 };
+            let image = decode(&striped_jpeg(width, height), fit).unwrap().image.unwrap();
+            assert_eq!(image.size, Size { width: width as u32, height: height as u32 });
+            let values = grays(&image);
+            assert!(
+                values[8] < 40 && values[9] < 40 && values[10] > 215 && values[11] > 215,
+                "{width}x{height}: {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scales_a_narrow_jpeg_by_its_long_side() {
+        // 1x64 into 1x32: the long side decodes at 1/2, so each output pixel is one two-pixel stripe, alternating.
+        let fit = Request::Fit { max_width: 2000, max_height: 32, orientation: 1 };
+        let image = decode(&striped_jpeg(1, 64), fit).unwrap().image.unwrap();
+        assert_eq!(image.size, Size { width: 1, height: 32 });
+        let values = grays(&image);
+        assert!(values[4] < 40 && values[5] > 215 && values[6] < 40, "{values:?}");
+    }
+
+    #[test]
+    fn refuses_an_interlaced_png_cut_short_after_its_last_row() {
+        let png = include_bytes!("../fixtures/png-interlaced.png");
+        assert!(decode(png, Request::Check).is_ok());
+        for cut in [1, 4, 12] {
+            let short = &png[..png.len() - cut];
+            assert!(decode(short, Request::Check).is_err(), "check, {cut} bytes short");
+            let fit = Request::Fit { max_width: 48, max_height: 32, orientation: 1 };
+            assert!(decode(short, fit).is_err(), "fit, {cut} bytes short");
+        }
+    }
+
+    #[test]
+    fn refuses_an_image_without_pixels() {
+        // A GIF with a 0x0 logical screen and a 1x1 frame.
+        let gif = [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21, 0xf9, 4, 1, 0,
+            0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0x44, 0, 0x3b,
+        ];
+        assert!(decode(&gif, Request::Check).is_err());
+        assert!(decode(&gif, Request::Fit { max_width: 10, max_height: 10, orientation: 1 }).is_err());
+    }
+
+    /// A 1x1 lossless (SOF3) gray JPEG of `precision` bits whose one sample is the predictor's start, half the range.
+    fn lossless_midpoint(precision: u8) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc4, 0, 20, 0, 1];
+        bytes.extend([0; 15]);
+        bytes.push(0);
+        bytes.extend([0xff, 0xc3, 0, 11, precision, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        bytes.extend([0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0, 0x7f, 0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn reads_16_and_12_bit_gray_jpeg_samples_at_their_precision() {
+        for precision in [16, 12] {
+            let fit = Request::Fit { max_width: 10, max_height: 10, orientation: 1 };
+            let image = decode(&lossless_midpoint(precision), fit).unwrap().image.unwrap();
+            assert_eq!(grays(&image), vec![128], "{precision} bits");
+        }
     }
 
     #[test]

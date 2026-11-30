@@ -43,6 +43,7 @@ type Exports = {
 	readonly memory: WebAssembly.Memory;
 	alloc(len: number): number;
 	dealloc(pointer: number, len: number): void;
+	release(): void;
 	check(pointer: number, len: number): number;
 	fit(pointer: number, len: number, maxWidth: number, maxHeight: number, orientation: number): number;
 	shrink(width: number, height: number): void;
@@ -136,6 +137,8 @@ class Job implements ImageJob {
 
 	/** `use` with `bytes` copied into the instance, freed after it returns. */
 	#withInput<T>(exports: Exports, bytes: Uint8Array, use: (pointer: number) => T): T {
+		// The previous image and encoding go first: the input then reuses their memory instead of growing it.
+		exports.release();
 		const pointer = exports.alloc(bytes.length);
 		// A view made after `alloc`, which may have grown the memory.
 		new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);

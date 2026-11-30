@@ -8,9 +8,10 @@ pub struct Size {
 }
 
 impl Size {
-    /// The size turned by EXIF `orientation`: 5 to 8 swap width and height.
+    /// The size turned by EXIF `orientation`: 5 to 8 swap width and height; any other value is upright, as the area
+    /// filter takes it.
     pub fn oriented(self, orientation: u32) -> Size {
-        if orientation >= 5 {
+        if matches!(orientation, 5..=8) {
             Size { width: self.height, height: self.width }
         } else {
             self
@@ -94,6 +95,9 @@ mod tests {
         assert_eq!(size(4, 3).oriented(4), size(4, 3));
         assert_eq!(size(4, 3).oriented(5), size(3, 4));
         assert_eq!(size(4, 3).oriented(8), size(3, 4));
+        // Out of range: upright, as the area filter places pixels for it.
+        assert_eq!(size(4, 3).oriented(9), size(4, 3));
+        assert_eq!(size(4, 3).oriented(255), size(4, 3));
     }
 
     #[test]

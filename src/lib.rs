@@ -5,7 +5,7 @@
 // needs more traps, so a decompression bomb fails its job instead of growing a phone's process toward 4 GiB.
 //
 // The exports, called by the TypeScript wrapper (`js/index.ts`):
-// - `alloc(len)` and `dealloc(ptr, len)`: the input bytes' buffer;
+// - `alloc(len)` and `dealloc(ptr, len)`: the input bytes' buffer; `release()`: the kept image and output freed first;
 // - `check(ptr, len)` and `fit(ptr, len, max_width, max_height, orientation)`: 0 when the bytes decode, -1 when not;
 // - `shrink(width, height)`: the kept image, smaller;
 // - `encode_png()` and `encode_jpeg(quality)`: the output's length, -1 when it cannot be encoded; `output_ptr()`;
@@ -44,18 +44,23 @@ thread_local! {
 /// A buffer of `len` bytes for the input; the host frees it with `dealloc`.
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    match Layout::array::<u8>(len) {
-        // An empty buffer is never read or freed.
-        Ok(layout) if len > 0 => {
-            // SAFETY: the layout's size is not zero.
-            let pointer = unsafe { std::alloc::alloc(layout) };
-            if pointer.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            pointer
-        }
-        _ => NonNull::dangling().as_ptr(),
+    allocate(len)
+}
+
+/// `alloc`'s work, in Rust's ABI so a test sees its panic (an `extern "C"` function aborts instead).
+fn allocate(len: usize) -> *mut u8 {
+    // An empty buffer is never read or freed.
+    if len == 0 {
+        return NonNull::dangling().as_ptr();
     }
+    // Past `isize::MAX` (2 GiB here) there is no layout: a trap, as for any input too large.
+    let layout = Layout::array::<u8>(len).expect("an input buffer fits in memory");
+    // SAFETY: the layout's size is not zero.
+    let pointer = unsafe { std::alloc::alloc(layout) };
+    if pointer.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    pointer
 }
 
 /// Frees a buffer `alloc` made.
@@ -67,6 +72,16 @@ pub unsafe extern "C" fn dealloc(pointer: *mut u8, len: usize) {
     if len > 0 {
         std::alloc::dealloc(pointer, Layout::array::<u8>(len).expect("alloc made this layout"));
     }
+}
+
+/// Frees the kept image and the last encoding: the host calls it before it allocates the next input, so that input
+/// reuses their memory instead of growing it.
+#[no_mangle]
+pub extern "C" fn release() {
+    JOB.with_borrow_mut(|job| {
+        job.image = None;
+        job.output = Vec::new();
+    })
 }
 
 /// Decodes the bytes to check them and keeps nothing: 0 when they decode (the size as stored is then the source's),
@@ -111,7 +126,8 @@ pub extern "C" fn shrink(width: u32, height: u32) {
     JOB.with_borrow_mut(|job| {
         let image = job.image.take().expect("shrink needs a fitted image");
         job.output = Vec::new();
-        let smaller = decode::shrink(&image, Size { width, height }).expect("a smaller image fits in memory");
+        let target = Size { width, height };
+        let smaller = area::scale(&image.pixels, image.size, image.channels, target, 1).expect("a smaller image fits");
         drop(image);
         job.image = Some(smaller);
     })
@@ -170,4 +186,21 @@ pub extern "C" fn image_width() -> u32 {
 #[no_mangle]
 pub extern "C" fn image_height() -> u32 {
     JOB.with_borrow(|job| job.image.as_ref().map_or(0, |image| image.size.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_gives_an_empty_input_a_pointer_it_never_reads() {
+        assert!(!allocate(0).is_null());
+    }
+
+    #[test]
+    #[should_panic(expected = "an input buffer fits in memory")]
+    fn alloc_traps_for_a_length_past_any_layout() {
+        // On wasm32 that is 2 GiB or more: a panic, which aborts the call as a trap, never a pointer out of bounds.
+        allocate(usize::MAX);
+    }
 }

@@ -60,8 +60,10 @@ logical screen), WebP (lossy, lossless, alpha, the first frame of an animation) 
 ## Memory
 
 A WebAssembly instance's memory never shrinks while the instance lives; the only way to free it is to drop the
-instance. A job is one instance. Keep a job for a burst of images (it settles at the largest image's peak), then
-drop it. Its memory goes at the engine's next garbage collection.
+instance. A job is one instance. Keep a job for a burst of images, then drop it; its memory goes at the engine's next
+garbage collection. Each `check` and `fit` frees the previous image and encoding before it takes the next input, so a
+job settles at its largest image's peak: twelve large images in a row (JPEG, progressive JPEG, photo and screenshot
+PNG, twice over) stayed within 0.2 MiB of the largest one's peak alone (`test/index.test.ts` holds it to 1 MiB).
 
 Peaks when fitting into 2000x2000 and encoding as JPEG and PNG (`test/index.test.ts`):
 
@@ -96,7 +98,10 @@ npm run bench                       # time, peak memory and output size against 
 ```
 
 `scripts/ci.sh <job>` is what CI runs (`.github/workflows/ci.yml`), so a local run matches it. The fixtures are
-synthetic, made by `fixtures/generate`, so the repository carries no third-party images.
+synthetic, made by `fixtures/generate`, so the repository carries no third-party images. `test/digests.json` holds what
+every case of `test/outputs.js` must give, on every Node version, in workerd and in a browser; `npm run digests`
+rewrites it when the output changes on purpose. `THIRD-PARTY.md` is written by `npm run notices` from `Cargo.lock`, and
+CI fails when it is stale or a crate's notice is missing.
 
 ## Releasing
 
@@ -140,5 +145,5 @@ Trusted publishing needs npm 11.5.1 or later and Node 22.14 or later. The workfl
 
 ## Licence
 
-MIT. `pi-images.wasm` includes the Rust crates listed in [THIRD-PARTY.md](THIRD-PARTY.md). This software is based in
-part on the work of the Independent JPEG Group.
+MIT. `pi-images.wasm` includes the Rust crates listed in [THIRD-PARTY.md](THIRD-PARTY.md), with their notices, which
+the package ships. This software is based in part on the work of the Independent JPEG Group.
