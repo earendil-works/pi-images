@@ -220,6 +220,14 @@ describe("a job for several images", () => {
 		assert.ok(images.jpeg(80));
 	});
 
+	it("keeps no image from before a fit that fails", async () => {
+		const images = await job();
+		assert.ok(images.fit(bytesOf("png-rgb.png"), 4000, 4000, 1));
+		assert.equal(images.fit(new Uint8Array([1, 2, 3]), 4000, 4000, 1), undefined);
+		// Encoding needs a fitted image: the earlier one is gone, so the call traps.
+		assert.throws(() => images.png(), WebAssembly.RuntimeError);
+	});
+
 	it("throws on every call once closed", async () => {
 		const images = await job();
 		images.close();

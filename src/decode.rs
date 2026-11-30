@@ -240,6 +240,26 @@ mod tests {
         assert_eq!(pixels, vec![255, 0, 127, 0, 0, 0]);
     }
 
+    /// A 2x2000 gray JPEG of stripes two rows high: black, white, black...
+    fn tall_jpeg() -> Vec<u8> {
+        let pixels: Vec<u8> = (0..2000u32).flat_map(|y| [if (y / 2) % 2 == 0 { 0 } else { 255 }; 2]).collect();
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 100).encode(&pixels, 2, 2000, jpeg_encoder::ColorType::Luma).unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_jpeg_in_full_when_a_scale_would_undershoot_one_side() {
+        // Into 1x1000: at 1/2 and 1/4 the width rounds to 1 already, and `jpeg-decoder` picks a scale once either side
+        // is large enough, so asked for 1/4 it decodes at 1/8 (1x250, the stripes blurred to gray). Decoded in full,
+        // each output row is one stripe: black, white, black...
+        let decoded = decode(&tall_jpeg(), Request::Fit { max_width: 4000, max_height: 1000, orientation: 1 }).unwrap();
+        let image = decoded.image.unwrap();
+        assert_eq!(image.size, Size { width: 1, height: 1000 });
+        let rows: Vec<u8> = image.pixels.chunks(3).map(|pixel| pixel[0]).collect();
+        assert!(rows[100] < 40 && rows[101] > 215 && rows[998] < 40 && rows[999] > 215, "{:?}", &rows[96..104]);
+    }
+
     #[test]
     fn refuses_unknown_and_damaged_bytes() {
         assert!(decode(b"hello", Request::Check).is_err());
