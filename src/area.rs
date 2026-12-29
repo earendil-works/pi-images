@@ -89,6 +89,11 @@ impl Area {
     /// Writes a source row unscaled, turned upright.
     fn copy<const IN: usize>(&mut self, row: &[u8]) {
         let y = self.rows_in;
+        if self.upright() && IN == self.channels {
+            let start = self.place(0, y);
+            self.out[start..start + row.len()].copy_from_slice(row);
+            return;
+        }
         for x in 0..self.source.width {
             let pixel = rgba::<IN>(row, x as usize);
             let at = self.place(x, y);
@@ -99,6 +104,23 @@ impl Area {
     /// Reduces a source row to `target.width` pixels into `self.row`.
     fn reduce<const IN: usize>(&mut self, row: &[u8]) {
         let alpha = IN == 2 || IN == 4;
+        // RGB, most photos: slices, so the bounds are checked once per span instead of once per channel.
+        if IN == 3 {
+            let mut shares = self.shares.as_slice();
+            for (&(first, count), out) in self.spans.iter().zip(self.row.as_chunks_mut::<3>().0) {
+                let (covered, rest) = shares.split_at(count as usize);
+                shares = rest;
+                let from = first as usize * 3;
+                let mut sum = [0f32; 3];
+                for (w, p) in covered.iter().zip(row[from..from + count as usize * 3].as_chunks::<3>().0) {
+                    sum[0] += w * p[0] as f32;
+                    sum[1] += w * p[1] as f32;
+                    sum[2] += w * p[2] as f32;
+                }
+                *out = sum;
+            }
+            return;
+        }
         let mut share = 0;
         for (x, &(first, count)) in self.spans.iter().enumerate() {
             let (mut r, mut g, mut b, mut a) = (0f32, 0f32, 0f32, 0f32);
@@ -153,6 +175,15 @@ impl Area {
     /// Writes the accumulated output row, turned upright, and starts the next.
     fn emit(&mut self) {
         let y = self.rows_out;
+        if self.upright() && self.channels == 3 {
+            let start = self.place(0, y);
+            let w = self.sum_weight;
+            for (out, sum) in self.out[start..start + self.sum.len()].iter_mut().zip(&self.sum) {
+                *out = byte(sum / w);
+            }
+            self.next_row();
+            return;
+        }
         for x in 0..self.target.width {
             let at = x as usize * self.channels;
             let pixel = if self.channels == 4 {
@@ -174,9 +205,18 @@ impl Area {
             let to = self.place(x, y);
             self.out[to..to + self.channels].copy_from_slice(&pixel[..self.channels]);
         }
+        self.next_row();
+    }
+
+    fn next_row(&mut self) {
         self.sum.fill(0.0);
         self.sum_weight = 0.0;
         self.rows_out += 1;
+    }
+
+    /// Whether output rows are written as they come, without turning them.
+    fn upright(&self) -> bool {
+        !matches!(self.orientation, 2..=8)
     }
 
     /// The byte offset in the upright output of output pixel (`x`, `y`) before orientation.
